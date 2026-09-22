@@ -121,6 +121,35 @@ output size is not a constant and will change as models change. And whenever a f
 both dimensions, ask what happens if the input is not already that shape, since ffmpeg will
 obey the instruction rather than protect the picture.
 
+## Put AAC in the delivered MP4, never MP3
+
+An assembly that takes the song straight from an MP3 and muxes it into an MP4 with `-c:a copy`
+produces a file that probes perfectly: the audio stream is there, its duration matches the
+video, and a PCM hash against the source comes out identical. It is still broken as a
+deliverable. QuickTime Player, Finder's preview, and Safari do not decode MP3 inside an MP4
+container, so on the machine the work is handed to, the film plays in silence with no error
+message and nothing in the player to suggest a codec problem. The Yuguotianqing music video
+shipped this way: the Telegram cut had been re-encoded to AAC for upload and played fine, the
+high quality master kept the original MP3 stream, and the master was reported back as having
+no audio at all two days later.
+
+Copying the audio stream is the tempting choice because it is provably lossless, and a
+verification step built around hashing the audio will actively reward it. Resist that: the
+thing being verified is bit-fidelity, and the thing that matters is whether the file plays.
+Encode to AAC on the way out and copy the video stream, which costs nothing in picture
+quality and takes seconds on a finished master:
+
+```
+ffmpeg -i master-with-mp3.mp4 -map 0:v:0 -map 0:a:0 \
+       -c:v copy -c:a aac -b:a 320k -movflags +faststart out.mp4
+```
+
+Then confirm it with a decoder that is not ffmpeg, because ffmpeg will happily play back the
+exact combination the target platform refuses. On macOS `afinfo out.mp4` is enough: it reports
+the data format if CoreAudio can read the track and fails outright if it cannot. Keeping the
+MP3 master alongside as an archival copy is fine, as long as the file anyone is asked to watch
+is the AAC one.
+
 ## Stills, faces, and chained shots
 
 The plan decides these per shot, and the manifest records what each shot actually used.
