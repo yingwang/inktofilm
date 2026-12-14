@@ -6,6 +6,7 @@ import json
 import re
 import shlex
 import subprocess
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence
 
@@ -74,6 +75,10 @@ class ProductionPlan:
         return raw
 
 
+DEFAULT_MIN_SECONDS = 5
+DEFAULT_MAX_SECONDS = 15
+
+
 PRODUCTION_PLAN_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "additionalProperties": False,
@@ -103,7 +108,11 @@ PRODUCTION_PLAN_SCHEMA: Dict[str, Any] = {
                 "properties": {
                     "shot_id": {"type": "string"},
                     "scene": {"type": "string"},
-                    "duration_seconds": {"type": "integer", "minimum": 5, "maximum": 15},
+                    "duration_seconds": {
+                        "type": "integer",
+                        "minimum": DEFAULT_MIN_SECONDS,
+                        "maximum": DEFAULT_MAX_SECONDS,
+                    },
                     "prompt": {"type": "string"},
                     "dialogue": {"type": "string"},
                     "assertions": {
@@ -144,7 +153,7 @@ PRODUCTION_PLAN_SCHEMA: Dict[str, Any] = {
 
 
 PRODUCTION_PLAN_INSTRUCTIONS = """You are the director and production planner for a short AI film.
-Convert the screenplay below into a coherent 30-60 second production plan of 5-10 shots.
+{timing}
 Keep locations and speaking characters limited. Preserve story causality and exact dialogue.
 Every video prompt must restate all visible character appearance, costume, location, lighting,
 camera, action, continuity, and dialogue requirements so shots can be generated independently.
@@ -251,13 +260,58 @@ def _continuation(raw: Mapping[str, Any], shot_id: str) -> Optional[float]:
     )
 
 
-def parse_plan(raw: Mapping[str, Any]) -> ProductionPlan:
+@dataclass(frozen=True)
+class ShotTiming:
+    """Share one duration contract across both planners and authored JSON plans."""
+
+    single_take: Optional[int] = None
+    max_shot_seconds: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.single_take is not None and self.max_shot_seconds is not None:
+            raise ProductionError("Choose either --single-take or --max-shot-seconds")
+        for value in (self.single_take, self.max_shot_seconds):
+            if value is not None and (type(value) is not int or value < 1):
+                raise ProductionError("Shot duration must be a positive whole number of seconds")
+
+    @property
+    def bounds(self) -> tuple[int, int]:
+        if self.single_take is not None:
+            return self.single_take, self.single_take
+        if self.max_shot_seconds is not None:
+            return 1, self.max_shot_seconds
+        return DEFAULT_MIN_SECONDS, DEFAULT_MAX_SECONDS
+
+    def schema(self) -> Dict[str, Any]:
+        schema = deepcopy(PRODUCTION_PLAN_SCHEMA)
+        shots = schema["properties"]["shots"]
+        if self.single_take is not None:
+            shots["maxItems"] = 1
+        low, high = self.bounds
+        shots["items"]["properties"]["duration_seconds"].update(minimum=low, maximum=high)
+        return schema
+
+    def instructions(self) -> str:
+        if self.single_take is not None:
+            return (
+                f"Plan exactly one continuous take of {self.single_take} seconds without cuts. "
+                "Put consecutive timed beats inside that shot's prompt."
+            )
+        if self.max_shot_seconds is not None:
+            return f"Follow the screenplay's pacing. Each shot lasts 1-{self.max_shot_seconds} seconds."
+        return "Convert the screenplay below into a coherent 30-60 second production plan of 5-10 shots."
+
+
+def parse_plan(raw: Mapping[str, Any], timing: ShotTiming = ShotTiming()) -> ProductionPlan:
     raw_characters = raw.get("characters")
     raw_shots = raw.get("shots")
     if not isinstance(raw_characters, list):
         raise ProductionError("Production plan needs a characters array")
     if not isinstance(raw_shots, list) or not raw_shots:
         raise ProductionError("Production plan needs at least one shot")
+    if timing.single_take is not None and len(raw_shots) != 1:
+        raise ProductionError("--single-take requires exactly one shot")
+    low, high = timing.bounds
 
     characters: List[CharacterSpec] = []
     for index, item in enumerate(raw_characters):
@@ -285,12 +339,14 @@ def parse_plan(raw: Mapping[str, Any]) -> ProductionPlan:
         shot_id = safe_id(_text(item, "shot_id", f"Shot {index + 1}"), f"shot-{index + 1:02d}")
         if shot_id in seen:
             raise ProductionError(f"Duplicate shot id: {shot_id}")
-        try:
-            duration = int(item.get("duration_seconds"))
-        except (TypeError, ValueError) as exc:
-            raise ProductionError(f"Shot '{shot_id}' has invalid duration_seconds") from exc
-        if not 5 <= duration <= 15:
-            raise ProductionError(f"Shot '{shot_id}' duration_seconds must be 5..15")
+        duration = item.get("duration_seconds")
+        if isinstance(duration, str) and duration.strip().isdecimal():
+            duration = int(duration)
+        if isinstance(duration, float) and duration.is_integer():
+            duration = int(duration)
+        if type(duration) is not int or not low <= duration <= high:
+            expected = str(low) if low == high else f"{low}..{high}"
+            raise ProductionError(f"Shot '{shot_id}' duration_seconds must be {expected} (integer)")
         raw_assertions = item.get("assertions")
         if not isinstance(raw_assertions, list) or not raw_assertions:
             raise ProductionError(f"Shot '{shot_id}' needs semantic assertions")
@@ -386,32 +442,37 @@ class ProductionPlanner(Protocol):
 
 
 class CodexProductionPlanner:
-    def __init__(self, provider: CodexCLIProvider):
+    def __init__(self, provider: CodexCLIProvider, timing: ShotTiming = ShotTiming()):
         self.provider = provider
+        self.timing = timing
 
     def plan(self, script: str) -> ProductionPlan:
         if not script.strip():
             raise ProductionError("Screenplay cannot be empty")
-        prompt = PRODUCTION_PLAN_INSTRUCTIONS + script.strip()
-        return parse_plan(self.provider.run_json(prompt, PRODUCTION_PLAN_SCHEMA))
+        prompt = PRODUCTION_PLAN_INSTRUCTIONS.format(timing=self.timing.instructions()) + script.strip()
+        return parse_plan(self.provider.run_json(prompt, self.timing.schema()), self.timing)
 
 
 class CommandProductionPlanner:
     """Use an explicitly selected JSON stdin/stdout command as the planner."""
 
-    def __init__(self, command: Sequence[str], timeout_seconds: float = 600.0):
+    def __init__(
+        self, command: Sequence[str], timeout_seconds: float = 600.0, timing: ShotTiming = ShotTiming()
+    ):
         if not command:
             raise ProductionError("Planner command cannot be empty")
         self.command = list(command)
         self.timeout_seconds = timeout_seconds
+        self.timing = timing
 
     @classmethod
     def from_string(
         cls,
         value: str,
         timeout_seconds: float = 600.0,
+        timing: ShotTiming = ShotTiming(),
     ) -> "CommandProductionPlanner":
-        return cls(shlex.split(value), timeout_seconds)
+        return cls(shlex.split(value), timeout_seconds, timing)
 
     def plan(self, script: str) -> ProductionPlan:
         if not script.strip():
@@ -420,7 +481,7 @@ class CommandProductionPlanner:
             "schema_version": "1.0",
             "task": "screenplay_to_short_film_plan",
             "script": script,
-            "output_schema": PRODUCTION_PLAN_SCHEMA,
+            "output_schema": self.timing.schema(),
         }
         try:
             completed = subprocess.run(
@@ -441,4 +502,4 @@ class CommandProductionPlanner:
             raise ProductionError("Planner command did not return valid JSON") from exc
         if not isinstance(raw, dict):
             raise ProductionError("Planner command result must be a JSON object")
-        return parse_plan(raw)
+        return parse_plan(raw, self.timing)

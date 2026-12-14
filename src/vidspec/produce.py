@@ -476,6 +476,12 @@ class ProductionOrchestrator:
             )
 
         if plan_only:
+            if len(plan.shots) == 1:
+                prompt_path = output_dir / "prompt.txt"
+                prompt_path.write_text(
+                    _generation_prompt(plan, plan.shots[0]) + "\n", encoding="utf-8"
+                )
+                manifest["prompt"] = prompt_path.name
             write_manifest()
             return ProductionResult(plan, output_dir, None, None, manifest_path)
         unknown_faces = sorted(
@@ -496,6 +502,21 @@ class ProductionOrchestrator:
                     "A semantic evaluator is required unless --plan-only, --stills-only, "
                     "or --no-judge is used"
                 )
+
+        # Reject unsupported requests before spending credits on portraits or stills.
+        if not stills_only and isinstance(self.generator, FalMiniMaxGenerator):
+            for shot in plan.shots:
+                if shot.shot_id in select:
+                    continue
+                existing = self._existing_attempts(output_dir, shot.shot_id)
+                if shot.shot_id not in reshoot and existing and (
+                    self.evaluator is None or existing >= max_retries + 1
+                ):
+                    continue
+                from_image = shot.continue_from_previous is not None or (
+                    self.image_generator is not None and bool(shot.still_prompt)
+                )
+                self.generator.validate_duration(shot.duration_seconds, from_image=from_image)
 
         references = self._reference_stills(plan, output_dir)
         stills = self._shot_stills(plan, output_dir, references)

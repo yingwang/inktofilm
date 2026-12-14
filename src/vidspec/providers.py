@@ -517,6 +517,14 @@ class FalMiniMaxGenerator:
     def _load_client(self) -> Any:
         return _fal_client(self._client)
 
+    def validate_duration(self, seconds: int, *, from_image: bool) -> None:
+        endpoint = self.image_model if from_image else self.model
+        if endpoint.startswith("minimax/h3") and seconds > 15:
+            raise ProviderError(
+                f"{endpoint} supports at most 15 seconds per shot, got {seconds}. "
+                "Use --plan-only or a compatible --video-command."
+            )
+
     def generate(
         self,
         prompt: str,
@@ -524,6 +532,7 @@ class FalMiniMaxGenerator:
         aspect_ratio: str,
         destination: Path,
     ) -> Path:
+        self.validate_duration(duration_seconds, from_image=False)
         if not os.environ.get("FAL_KEY"):
             raise ProviderError("FAL_KEY is required for the fal MiniMax provider")
         client = self._load_client()
@@ -558,6 +567,7 @@ class FalMiniMaxGenerator:
         end_image: Optional[Path] = None,
     ) -> Path:
         """Generate a continuation using a still as the exact first-frame condition."""
+        self.validate_duration(duration_seconds, from_image=True)
         if not os.environ.get("FAL_KEY"):
             raise ProviderError("FAL_KEY is required for the fal MiniMax provider")
         if not start_image.is_file():

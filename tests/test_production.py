@@ -3,14 +3,17 @@ import subprocess
 
 import pytest
 
+from vidspec.cli import main
 from vidspec.models import CaseReport, Finding
-from vidspec.produce import ProductionOrchestrator
+from vidspec.produce import ProductionOrchestrator, _generation_prompt
 from vidspec.production import (
     CharacterSpec,
+    CodexProductionPlanner,
     CommandProductionPlanner,
     ProductionError,
     ProductionPlan,
     ShotSpec,
+    ShotTiming,
     parse_plan,
 )
 from vidspec.providers import (
@@ -47,6 +50,109 @@ def _raw_plan():
             }
         ],
     }
+
+
+@pytest.mark.parametrize("seconds", [1, 34, 45, 60, 120])
+def test_single_take_constrains_codex_without_changing_defaults(seconds):
+    class Planner:
+        def run_json(self, prompt, schema):
+            assert f"one continuous take of {seconds} seconds" in prompt
+            assert "5-10 shots" not in prompt
+            shots = schema["properties"]["shots"]
+            assert shots["minItems"] == shots["maxItems"] == 1
+            duration = shots["items"]["properties"]["duration_seconds"]
+            assert duration["minimum"] == duration["maximum"] == seconds
+            raw = _raw_plan()
+            raw["shots"][0]["duration_seconds"] = seconds
+            return raw
+
+    timing = ShotTiming(single_take=seconds)
+    plan = CodexProductionPlanner(Planner(), timing).plan("Follow the traveler.")
+    assert plan.shots[0].duration_seconds == seconds
+    default = ShotTiming().schema()["properties"]["shots"]
+    assert "maxItems" not in default
+    assert default["items"]["properties"]["duration_seconds"]["maximum"] == 15
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 34.5, True])
+def test_single_take_requires_positive_whole_seconds(seconds):
+    with pytest.raises(ProductionError, match="positive whole"):
+        ShotTiming(single_take=seconds)
+
+
+def test_custom_planner_checks_requested_duration_even_if_schema_is_ignored(monkeypatch):
+    def fake_run(command, **kwargs):
+        schema = json.loads(kwargs["input"])["output_schema"]
+        shots = schema["properties"]["shots"]
+        assert shots["maxItems"] == 1
+        assert shots["items"]["properties"]["duration_seconds"]["minimum"] == 34
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(_raw_plan()))
+
+    monkeypatch.setattr("vidspec.production.subprocess.run", fake_run)
+    planner = CommandProductionPlanner.from_string("test", timing=ShotTiming(single_take=34))
+    with pytest.raises(ProductionError, match="must be 34"):
+        planner.plan("Follow the traveler.")
+
+
+def test_shot_limit_and_single_take_have_different_contracts():
+    raw = _raw_plan()
+    raw["shots"].append(dict(raw["shots"][0], shot_id="return", duration_seconds=45))
+    with pytest.raises(ProductionError, match="5..15"):
+        parse_plan(raw)
+    with pytest.raises(ProductionError, match="exactly one"):
+        parse_plan(raw, ShotTiming(single_take=45))
+    with pytest.raises(ProductionError, match="1..44"):
+        parse_plan(raw, ShotTiming(max_shot_seconds=44))
+    plan = parse_plan(raw, ShotTiming(max_shot_seconds=45))
+    assert [shot.duration_seconds for shot in plan.shots] == [5, 45]
+
+
+@pytest.mark.parametrize("duration", [34.5, True, 0, "34.5"])
+def test_authored_plan_cannot_round_a_duration_to_fit(duration):
+    raw = _raw_plan()
+    raw["shots"][0]["duration_seconds"] = duration
+    with pytest.raises(ProductionError, match="duration_seconds"):
+        parse_plan(raw, ShotTiming(single_take=34))
+
+
+def test_single_take_cli_exports_exact_first_prompt_offline(tmp_path):
+    raw = _raw_plan()
+    raw["shots"][0]["duration_seconds"] = 34
+    script = tmp_path / "scene.md"
+    script.write_text("Follow the traveler.", encoding="utf-8")
+    plan_file = tmp_path / "input.json"
+    plan_file.write_text(json.dumps(raw), encoding="utf-8")
+    output = tmp_path / "bundle"
+    args = [
+        "produce", str(script), "--plan", str(plan_file), "--single-take", "34",
+        "--plan-only", "-o", str(output),
+    ]
+    with pytest.raises(SystemExit) as result:
+        main(args)
+    assert result.value.code == 0
+    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "planned"
+    prompt = (output / manifest["prompt"]).read_text(encoding="utf-8")
+    plan = parse_plan(raw, ShotTiming(single_take=34))
+    assert prompt.strip() == _generation_prompt(plan, plan.shots[0])
+
+
+@pytest.mark.parametrize("still", ["", "A lantern at dusk"])
+def test_long_take_fails_before_portrait_generation(tmp_path, still):
+    class Images:
+        def generate(self, *args, **kwargs):
+            pytest.fail("No paid images should be requested")
+
+    raw = _raw_plan()
+    raw["characters"][0]["reference_prompt"] = "Traveler"
+    raw["shots"][0].update(duration_seconds=34, still_prompt=still)
+    plan = parse_plan(raw, ShotTiming(single_take=34))
+    producer = ProductionOrchestrator(
+        planner=None, generator=FalMiniMaxGenerator(), image_generator=Images()
+    )
+    endpoint = "image-to-video" if still else "text-to-video"
+    with pytest.raises(ProviderError, match=f"{endpoint} supports at most 15"):
+        producer.produce("test", tmp_path, plan=plan, unjudged=True)
 
 
 def test_parse_plan_normalizes_ids():
@@ -776,8 +882,6 @@ def test_orchestrator_refuses_to_shoot_without_a_judge_unless_told_to(tmp_path):
 
 
 def test_generation_prompt_describes_only_the_cast_the_shot_lists():
-    from vidspec.produce import _generation_prompt
-
     plan = _staged_plan()
     solo = _generation_prompt(plan, plan.shots[0])
     both = _generation_prompt(plan, plan.shots[1])
