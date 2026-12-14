@@ -22,6 +22,7 @@ from vidspec.production import (
     CodexProductionPlanner,
     CommandProductionPlanner,
     ProductionError,
+    ShotTiming,
     parse_plan,
     safe_id,
 )
@@ -172,6 +173,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     produce.add_argument("script", help="Markdown or text screenplay")
     produce.add_argument("--output", "-o", default="productions/latest")
+    timing = produce.add_mutually_exclusive_group()
+    timing.add_argument(
+        "--single-take", type=int, metavar="SECONDS",
+        help="plan exactly one continuous shot of this many seconds",
+    )
+    timing.add_argument(
+        "--max-shot-seconds", type=int, metavar="SECONDS",
+        help="allow shots from 1 second to this limit (default range: 5-15 seconds)",
+    )
     produce.add_argument(
         "--plan-only",
         action="store_true",
@@ -476,6 +486,7 @@ def _run(args: argparse.Namespace) -> int:
         return int(not all(checks.values()))
 
     if args.command == "produce":
+        timing = ShotTiming(single_take=args.single_take, max_shot_seconds=args.max_shot_seconds)
         script_path = Path(args.script).resolve()
         script = script_path.read_text(encoding="utf-8")
         codex = CodexCLIProvider(
@@ -491,14 +502,15 @@ def _run(args: argparse.Namespace) -> int:
                 raise ProductionError(f"Plan file is not valid JSON: {exc}") from exc
             if not isinstance(raw_plan, dict):
                 raise ProductionError("Plan file must hold a JSON object")
-            plan = parse_plan(raw_plan)
+            plan = parse_plan(raw_plan, timing)
         elif args.planner_command:
             planner = CommandProductionPlanner.from_string(
                 args.planner_command,
                 timeout_seconds=args.codex_timeout,
+                timing=timing,
             )
         else:
-            planner = CodexProductionPlanner(codex)
+            planner = CodexProductionPlanner(codex, timing)
         faces = _face_map(args.face)
         generator = None
         evaluator = None

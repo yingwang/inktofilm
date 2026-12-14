@@ -50,6 +50,33 @@ with the slow preset, so clips from different providers cut together and the fil
 composition and only the motion failed. Credentials are read from the environment and are not written
 to the bundle.
 
+### Plan a single take or change the shot duration limit
+
+The default planner targets 5–10 shots lasting 5–15 seconds each. To keep a sequence
+of timed actions in one continuous shot, give its exact duration in whole seconds:
+
+```bash
+inktofilm produce scene.md --single-take 34 --plan-only -o productions/long-take
+```
+
+For any one-shot plan, `--plan-only` also writes the first video prompt to `prompt.txt`
+and records its path in `manifest.json`. This lets you inspect the prompt or use it
+with a separate generator. The duration check applies to the plan. The generator
+still determines the actual clip length and whether the take stays continuous.
+
+For a sequence of shots, use `--max-shot-seconds 45` instead to allow 1–45 seconds
+per shot. Both options accept positive whole seconds and apply to Codex, custom
+planners, and supplied JSON. Repeat the same option when reusing the plan:
+
+```bash
+inktofilm produce scene.md --plan productions/long-take/plan.json \
+  --single-take 34 --plan-only -o productions/replay
+```
+
+This second command runs offline. The default MiniMax H3 endpoints retain their
+15-second limit. For longer shots, choose a compatible `--video-command`. InkToFilm
+checks the built-in provider limit before rendering portraits or stills for a video run.
+
 ### Staged and resumable production
 
 The bundle records the parsed plan as `plan.json` and the screenplay as `script.md`, overwriting files of those names in the output directory, so keep an authored plan elsewhere or read the written copy back before editing it. The bundle is resumable: a portrait, still, or shot attempt that already exists in the output
